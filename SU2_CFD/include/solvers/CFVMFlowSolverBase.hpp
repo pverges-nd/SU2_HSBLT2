@@ -171,6 +171,11 @@ class CFVMFlowSolverBase : public CSolver {
   vector<vector<su2double> > Inlet_Ptotal;      /*!< \brief Value of the Total P. */
   vector<vector<su2double> > Inlet_Ttotal;      /*!< \brief Value of the Total T. */
   vector<su2activematrix> Inlet_FlowDir;        /*!< \brief Value of the Flow Direction. */
+  vector<vector<su2double> > Farfield_Density;  /*!< \brief Value of the prescribed farfield density. */
+  vector<vector<su2double> > Farfield_Temperature; /*!< \brief Value of the prescribed farfield temperature. */
+  vector<vector<su2double> > Farfield_Pressure; /*!< \brief Value of the prescribed farfield pressure, if provided. */
+  vector<vector<unsigned short> > Farfield_PressureSpecified; /*!< \brief Flags for prescribed farfield pressure. */
+  vector<su2activematrix> Farfield_Velocity;    /*!< \brief Value of the prescribed farfield velocity. */
   vector<vector<su2double> > HeatFlux;          /*!< \brief Heat transfer coefficient for each boundary and vertex. */
   vector<vector<su2double> > HeatFluxTarget;    /*!< \brief Heat transfer coefficient for each boundary and vertex. */
   vector<su2activematrix> CharacPrimVar;        /*!< \brief Value of the characteristic variables at each boundary. */
@@ -1116,6 +1121,27 @@ class CFVMFlowSolverBase : public CSolver {
    */
   su2double GetInletAtVertex(unsigned short iMarker, unsigned long iVertex,
                              const CGeometry* geometry, su2double* val_inlet) const final;
+
+  /*!
+   * \brief Store a set of provided farfield profile values at a vertex.
+   * \param[in] val_farfield - vector containing the farfield values for the current vertex.
+   * \param[in] iMarker - Index of the surface marker.
+   * \param[in] iVertex - Vertex of the marker <i>iMarker</i> where the farfield state is being set.
+   */
+  void SetFarfieldAtVertex(const su2double* val_farfield, unsigned short iMarker, unsigned long iVertex,
+                           unsigned short nColumns = 0) final;
+
+  /*!
+   * \brief Get the set of values imposed at a farfield marker.
+   * \param[in] iMarker - Index of the surface marker.
+   * \param[in] iVertex - Vertex of the marker <i>iMarker</i> where the farfield state is being set.
+   * \param[in] geometry - Geometrical definition of the problem.
+   * \param[in,out] val_farfield - vector returning the farfield values for the current vertex.
+   * \return Value of the face area at the vertex.
+   */
+  su2double GetFarfieldAtVertex(unsigned short iMarker, unsigned long iVertex,
+                                const CGeometry* geometry, su2double* val_farfield,
+                                unsigned short nColumns = 0) const final;
 
   /*!
    * \author T. Kattmann

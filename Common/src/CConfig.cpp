@@ -1611,6 +1611,19 @@ void CConfig::SetConfig_Options() {
    * this tolerance will be used to match the coordinates in the input file to
    * the points on the grid. \n DEFAULT: 1E-6 \ingroup Config*/
   addDoubleOption("INLET_MATCHING_TOLERANCE", Inlet_Matching_Tol, 1e-6);
+  /*!\brief SPECIFIED_FARFIELD_PROFILE \n DESCRIPTION: Read farfield profile from a file (YES, NO) \n DEFAULT: NO \ingroup Config*/
+  addBoolOption("SPECIFIED_FARFIELD_PROFILE", Farfield_From_File, false);
+  /*!\brief FARFIELD_FILENAME \n DESCRIPTION: Input file for a specified farfield profile (w/ extension) \n DEFAULT: farfield.dat \ingroup Config*/
+  addStringOption("FARFIELD_FILENAME", Farfield_Filename, string("farfield.dat"));
+  /*!\brief SPECIFIED_FARFIELD_PARENT_FLOW \n DESCRIPTION: Read farfield profile values directly from a parent VTU solution file (YES, NO) \n DEFAULT: NO \ingroup Config*/
+  addBoolOption("SPECIFIED_FARFIELD_PARENT_FLOW", Farfield_From_Parent_File, false);
+  /*!\brief PARENT_FLOW_FILENAME \n DESCRIPTION: Parent VTU solution file used for direct farfield profile interpolation (w/ extension) \n DEFAULT: parentflow.vtu \ingroup Config*/
+  addStringOption("PARENT_FLOW_FILENAME", Parent_Flow_Filename, string("parentflow.vtu"));
+  /*!\brief FARFIELD_MATCHING_TOLERANCE
+   * \n DESCRIPTION: If a file is provided to specify the farfield profile,
+   * this tolerance will be used to match the coordinates in the input file to
+   * the points on the grid. \n DEFAULT: 1E-3 \ingroup Config*/
+  addDoubleOption("FARFIELD_MATCHING_TOLERANCE", Farfield_Matching_Tol, 1e-3);
   /*!\brief MARKER_INLET  \n DESCRIPTION: Inlet boundary marker(s) with the following formats,
    Total Conditions: (inlet marker, total temp, total pressure, flow_direction_x,
    flow_direction_y, flow_direction_z, ... ) where flow_direction is
@@ -3430,7 +3443,7 @@ void CConfig::SetHeader(SU2_COMPONENT val_software) const{
     cout << "\n";
     cout << "-------------------------------------------------------------------------\n";
     cout << "|    ___ _   _ ___                                                      |\n";
-    cout << "|   / __| | | |_  )   Release 8.5.0 \"Harrier\"                           |\n";
+    cout << "|   / __| | | |_  )   Release 8.5.1 \"Harrier\"                           |\n";
     cout << "|   \\__ \\ |_| |/ /                                                      |\n";
     switch (val_software) {
     case SU2_COMPONENT::SU2_CFD: cout << "|   |___/\\___//___|   Suite (Computational Fluid Dynamics Code)         |\n"; break;

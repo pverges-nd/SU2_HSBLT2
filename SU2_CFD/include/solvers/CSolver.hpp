@@ -2945,6 +2945,29 @@ public:
                                             const CGeometry* geometry, su2double* val_inlet) const { return 0; }
 
   /*!
+   * \brief A virtual member
+   * \param[in] val_farfield - vector containing the farfield values for the current vertex.
+   * \param[in] iMarker - Surface marker where the coefficient is computed.
+   * \param[in] iVertex - Vertex of the marker <i>iMarker</i> where the farfield state is being set.
+   */
+  inline virtual void SetFarfieldAtVertex(const su2double *val_farfield,
+                                          unsigned short iMarker,
+                                          unsigned long iVertex,
+                                          unsigned short nColumns = 0) { }
+
+  /*!
+   * \brief Get the set of values imposed at a farfield marker.
+   * \param[in] iMarker - Index of the surface marker.
+   * \param[in] iVertex - Vertex of the marker <i>iMarker</i> where the farfield state is being set.
+   * \param[in] geometry - Geometrical definition of the problem.
+   * \param[in,out] val_farfield - vector returning the farfield values for the current vertex.
+   * \return Value of the face area at the vertex.
+   */
+  inline virtual su2double GetFarfieldAtVertex(unsigned short iMarker, unsigned long iVertex,
+                                               const CGeometry* geometry, su2double* val_farfield,
+                                               unsigned short nColumns = 0) const { return 0; }
+
+  /*!
    * \brief Update the multi-grid structure for the customized boundary conditions.
    * \param geometry_container - Geometrical definition.
    * \param solver_container - Solver definition.
@@ -3446,6 +3469,38 @@ public:
                         int val_iter,
                         unsigned short val_kind_solver,
                         unsigned short val_kind_marker) const;
+
+  /*!
+   * \brief Load farfield profile data from file into a particular solver.
+   * \param[in] geometry - Geometrical definition of the problem.
+   * \param[in] solver - Container vector with all of the solvers.
+   * \param[in] config - Definition of the particular problem.
+   * \param[in] val_iter - Current external iteration number.
+   * \param[in] val_kind_solver - Solver container position.
+   * \param[in] val_kind_marker - Kind of marker to apply the profiles.
+   */
+  void LoadFarfieldProfile(CGeometry **geometry,
+                           CSolver ***solver,
+                           CConfig *config,
+                           int val_iter,
+                           unsigned short val_kind_solver,
+                           unsigned short val_kind_marker) const;
+
+  /*!
+   * \brief Load farfield profile data from a parent VTU solution file into a particular solver.
+   * \param[in] geometry - Geometrical definition of the problem.
+   * \param[in] solver - Container vector with all of the solvers.
+   * \param[in] config - Definition of the particular problem.
+   * \param[in] val_iter - Current external iteration number.
+   * \param[in] val_kind_solver - Solver container position.
+   * \param[in] val_kind_marker - Kind of marker to apply the profiles.
+   */
+  void LoadFarfieldProfileFromParentVTU(CGeometry **geometry,
+                                        CSolver ***solver,
+                                        CConfig *config,
+                                        int val_iter,
+                                        unsigned short val_kind_solver,
+                                        unsigned short val_kind_marker) const;
 
   /*!
    * \brief A virtual member.

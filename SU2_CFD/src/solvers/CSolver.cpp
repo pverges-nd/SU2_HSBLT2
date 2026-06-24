@@ -49,6 +49,332 @@
 #include "../../../Common/include/adt/CADTPointsOnlyClass.hpp"
 #include "../../include/CMarkerProfileReaderFVM.hpp"
 
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <numeric>
+#include <sstream>
+#include <stdexcept>
+
+
+namespace {
+
+struct VTUDataArrayInfo {
+  string name;
+  string type;
+  unsigned short nComponents = 1;
+  unsigned long long offset = 0;
+  bool inPoints = false;
+  bool inPointData = false;
+};
+
+struct ParentVTUPointData {
+  unsigned long nPoints = 0;
+  vector<su2double> coords;
+  vector<su2double> density;
+  vector<su2double> velocity;
+  vector<su2double> temperature;
+  vector<su2double> pressure;
+  bool pressureReadFromFile = false;
+};
+
+string GetXMLAttribute(const string& text, const string& name) {
+  const auto attrPos = text.find(name + "=");
+  if (attrPos == string::npos) return "";
+
+  const auto quotePos = text.find_first_of("\"'", attrPos + name.size() + 1);
+  if (quotePos == string::npos) return "";
+
+  const auto quote = text[quotePos];
+  const auto endQuotePos = text.find(quote, quotePos + 1);
+  if (endQuotePos == string::npos) return "";
+
+  return text.substr(quotePos + 1, endQuotePos - quotePos - 1);
+}
+
+unsigned long ParseUnsignedLongAttribute(const string& text, const string& name, const string& filename) {
+  const auto value = GetXMLAttribute(text, name);
+  if (value.empty()) {
+    throw runtime_error("Missing required VTU attribute '" + name + "' in " + filename + ".");
+  }
+  return static_cast<unsigned long>(stoull(value));
+}
+
+unsigned short ParseUnsignedShortAttribute(const string& text, const string& name, unsigned short defaultValue) {
+  const auto value = GetXMLAttribute(text, name);
+  if (value.empty()) return defaultValue;
+  return static_cast<unsigned short>(stoul(value));
+}
+
+unsigned long long ParseOffsetAttribute(const string& text, const string& filename) {
+  const auto value = GetXMLAttribute(text, "offset");
+  if (value.empty()) {
+    throw runtime_error("Missing appended-data offset for a VTU DataArray in " + filename + ".");
+  }
+  return stoull(value);
+}
+
+unsigned long long ReadLittleEndianUnsigned(const char* ptr, unsigned short nBytes) {
+  unsigned long long value = 0;
+  for (unsigned short iByte = 0; iByte < nBytes; ++iByte) {
+    value |= static_cast<unsigned long long>(static_cast<unsigned char>(ptr[iByte])) << (8 * iByte);
+  }
+  return value;
+}
+
+su2double ReadLittleEndianFloat(const char* ptr, const string& type) {
+  if (type == "Float32") {
+    const auto raw = static_cast<uint32_t>(ReadLittleEndianUnsigned(ptr, 4));
+    float value = 0.0f;
+    static_assert(sizeof(value) == sizeof(raw), "Unexpected Float32 size.");
+    memcpy(&value, &raw, sizeof(value));
+    return static_cast<su2double>(value);
+  }
+
+  if (type == "Float64") {
+    const auto raw = static_cast<uint64_t>(ReadLittleEndianUnsigned(ptr, 8));
+    double value = 0.0;
+    static_assert(sizeof(value) == sizeof(raw), "Unexpected Float64 size.");
+    memcpy(&value, &raw, sizeof(value));
+    return static_cast<su2double>(value);
+  }
+
+  throw runtime_error("Unsupported VTU floating-point DataArray type '" + type + "'.");
+}
+
+vector<VTUDataArrayInfo> ParseVTUDataArrays(const string& header, const string& filename) {
+  vector<VTUDataArrayInfo> arrays;
+
+  const auto pointsBegin = header.find("<Points");
+  const auto pointsEnd = (pointsBegin == string::npos) ? string::npos : header.find("</Points>", pointsBegin);
+  const auto pointDataBegin = header.find("<PointData");
+  const auto pointDataEnd = (pointDataBegin == string::npos) ? string::npos : header.find("</PointData>", pointDataBegin);
+
+  auto dataPos = header.find("<DataArray");
+  while (dataPos != string::npos) {
+    const auto dataEnd = header.find('>', dataPos);
+    if (dataEnd == string::npos) {
+      throw runtime_error("Malformed VTU DataArray tag in " + filename + ".");
+    }
+
+    const auto tag = header.substr(dataPos, dataEnd - dataPos + 1);
+    const auto format = GetXMLAttribute(tag, "format");
+    if (format == "appended") {
+      VTUDataArrayInfo info;
+      info.name = GetXMLAttribute(tag, "Name");
+      info.type = GetXMLAttribute(tag, "type");
+      info.nComponents = ParseUnsignedShortAttribute(tag, "NumberOfComponents", 1);
+      info.offset = ParseOffsetAttribute(tag, filename);
+      info.inPoints = (pointsBegin != string::npos && pointsEnd != string::npos && dataPos > pointsBegin && dataPos < pointsEnd);
+      info.inPointData = (pointDataBegin != string::npos && pointDataEnd != string::npos && dataPos > pointDataBegin && dataPos < pointDataEnd);
+      arrays.push_back(info);
+    }
+
+    dataPos = header.find("<DataArray", dataEnd + 1);
+  }
+
+  return arrays;
+}
+
+const VTUDataArrayInfo* FindPointDataArray(const vector<VTUDataArrayInfo>& arrays, const string& name) {
+  for (const auto& array : arrays) {
+    if (array.inPointData && array.name == name) return &array;
+  }
+  return nullptr;
+}
+
+const VTUDataArrayInfo* FindCoordinateArray(const vector<VTUDataArrayInfo>& arrays, unsigned short nDim) {
+  for (const auto& array : arrays) {
+    if (array.inPoints && array.nComponents >= nDim) return &array;
+  }
+  return nullptr;
+}
+
+vector<su2double> ReadVTUFloatArray(const string& fileData,
+                                    size_t appendedDataStart,
+                                    const VTUDataArrayInfo& array,
+                                    unsigned short headerBytes,
+                                    unsigned long nTuples,
+                                    const string& filename) {
+  if (array.type != "Float32" && array.type != "Float64") {
+    throw runtime_error("VTU DataArray '" + array.name + "' in " + filename +
+                        " must be Float32 or Float64 for parent flow transfer.");
+  }
+
+  const auto valueBytes = static_cast<unsigned short>((array.type == "Float32") ? 4 : 8);
+  const auto nValues = static_cast<size_t>(nTuples) * array.nComponents;
+  const auto expectedBytes = nValues * valueBytes;
+  const auto blockHeaderPos = appendedDataStart + static_cast<size_t>(array.offset);
+
+  if (blockHeaderPos + headerBytes > fileData.size()) {
+    throw runtime_error("VTU DataArray '" + array.name + "' offset is outside " + filename + ".");
+  }
+
+  const auto blockBytes = ReadLittleEndianUnsigned(fileData.data() + blockHeaderPos, headerBytes);
+  if (blockBytes < expectedBytes) {
+    ostringstream message;
+    message << "VTU DataArray '" << array.name << "' in " << filename << " is shorter than expected. "
+            << "Expected at least " << expectedBytes << " bytes, found " << blockBytes << ".";
+    throw runtime_error(message.str());
+  }
+
+  const auto valuesPos = blockHeaderPos + headerBytes;
+  if (valuesPos + expectedBytes > fileData.size()) {
+    throw runtime_error("VTU DataArray '" + array.name + "' extends outside " + filename + ".");
+  }
+
+  vector<su2double> values(nValues);
+  const auto* ptr = fileData.data() + valuesPos;
+  for (size_t iValue = 0; iValue < nValues; ++iValue) {
+    values[iValue] = ReadLittleEndianFloat(ptr + iValue * valueBytes, array.type);
+  }
+
+  return values;
+}
+
+ParentVTUPointData ReadParentVTUPointData(const string& filename, unsigned short nDim, su2double gasConstant) {
+  ifstream input(filename, ios::binary);
+  if (!input) {
+    throw runtime_error("Unable to open parent flow VTU file: " + filename + ".");
+  }
+
+  string fileData((istreambuf_iterator<char>(input)), istreambuf_iterator<char>());
+  if (fileData.empty()) {
+    throw runtime_error("Parent flow VTU file is empty: " + filename + ".");
+  }
+
+  const auto vtkTagEnd = fileData.find('>');
+  if (vtkTagEnd == string::npos) {
+    throw runtime_error("Malformed VTU file header in " + filename + ".");
+  }
+
+  const auto vtkTag = fileData.substr(0, vtkTagEnd + 1);
+  if (GetXMLAttribute(vtkTag, "type") != "UnstructuredGrid") {
+    throw runtime_error("Parent flow VTU file must be an UnstructuredGrid: " + filename + ".");
+  }
+  if (GetXMLAttribute(vtkTag, "byte_order") != "LittleEndian") {
+    throw runtime_error("Only LittleEndian VTU files are supported for parent flow transfer: " + filename + ".");
+  }
+  if (!GetXMLAttribute(vtkTag, "compressor").empty()) {
+    throw runtime_error("Compressed VTU appended data is not supported for parent flow transfer: " + filename + ".");
+  }
+
+  const auto headerType = GetXMLAttribute(vtkTag, "header_type");
+  unsigned short headerBytes = 4;
+  if (headerType == "UInt64") headerBytes = 8;
+  else if (headerType.empty() || headerType == "UInt32") headerBytes = 4;
+  else throw runtime_error("Unsupported VTU appended-data header_type '" + headerType + "' in " + filename + ".");
+
+  const auto appendedTagPos = fileData.find("<AppendedData");
+  if (appendedTagPos == string::npos) {
+    throw runtime_error("Parent flow VTU file does not contain AppendedData: " + filename + ".");
+  }
+
+  const auto appendedTagEnd = fileData.find('>', appendedTagPos);
+  if (appendedTagEnd == string::npos) {
+    throw runtime_error("Malformed AppendedData tag in " + filename + ".");
+  }
+
+  const auto appendedTag = fileData.substr(appendedTagPos, appendedTagEnd - appendedTagPos + 1);
+  if (GetXMLAttribute(appendedTag, "encoding") != "raw") {
+    throw runtime_error("Only raw VTU AppendedData encoding is supported for parent flow transfer: " + filename + ".");
+  }
+
+  const auto appendedUnderscore = fileData.find('_', appendedTagEnd + 1);
+  if (appendedUnderscore == string::npos) {
+    throw runtime_error("Raw VTU AppendedData marker '_' was not found in " + filename + ".");
+  }
+
+  const auto header = fileData.substr(0, appendedTagPos);
+  const auto piecePos = header.find("<Piece");
+  const auto pieceEnd = (piecePos == string::npos) ? string::npos : header.find('>', piecePos);
+  if (piecePos == string::npos || pieceEnd == string::npos) {
+    throw runtime_error("VTU Piece metadata was not found in " + filename + ".");
+  }
+
+  const auto pieceTag = header.substr(piecePos, pieceEnd - piecePos + 1);
+  const auto nPoints = ParseUnsignedLongAttribute(pieceTag, "NumberOfPoints", filename);
+  const auto arrays = ParseVTUDataArrays(header, filename);
+
+  const auto* coordInfo = FindCoordinateArray(arrays, nDim);
+  const auto* densityInfo = FindPointDataArray(arrays, "Density");
+  const auto* velocityInfo = FindPointDataArray(arrays, "Velocity");
+  const auto* momentumInfo = FindPointDataArray(arrays, "Momentum");
+  const auto* temperatureInfo = FindPointDataArray(arrays, "Temperature");
+  const auto* pressureInfo = FindPointDataArray(arrays, "Pressure");
+
+  if (!coordInfo) throw runtime_error("Could not find parent VTU point coordinates in " + filename + ".");
+  if (!densityInfo) throw runtime_error("Could not find PointData array 'Density' in " + filename + ".");
+  if (!temperatureInfo) throw runtime_error("Could not find PointData array 'Temperature' in " + filename + ".");
+  if (!velocityInfo && !momentumInfo) {
+    throw runtime_error("Could not find PointData array 'Velocity' or 'Momentum' in " + filename + ".");
+  }
+
+  if (densityInfo->nComponents != 1 || temperatureInfo->nComponents != 1) {
+    throw runtime_error("Parent VTU Density and Temperature arrays must have one component in " + filename + ".");
+  }
+  if (velocityInfo && velocityInfo->nComponents < nDim) {
+    throw runtime_error("Parent VTU Velocity array has fewer components than the child mesh dimension in " + filename + ".");
+  }
+  if (!velocityInfo && momentumInfo && momentumInfo->nComponents < nDim) {
+    throw runtime_error("Parent VTU Momentum array has fewer components than the child mesh dimension in " + filename + ".");
+  }
+  if (pressureInfo && pressureInfo->nComponents != 1) {
+    throw runtime_error("Parent VTU Pressure array must have one component in " + filename + ".");
+  }
+
+  ParentVTUPointData parent;
+  parent.nPoints = nPoints;
+
+  const auto appendedDataStart = appendedUnderscore + 1;
+  const auto coordRaw = ReadVTUFloatArray(fileData, appendedDataStart, *coordInfo, headerBytes, nPoints, filename);
+  parent.density = ReadVTUFloatArray(fileData, appendedDataStart, *densityInfo, headerBytes, nPoints, filename);
+  parent.temperature = ReadVTUFloatArray(fileData, appendedDataStart, *temperatureInfo, headerBytes, nPoints, filename);
+
+  parent.coords.resize(static_cast<size_t>(nPoints) * nDim);
+  for (auto iPoint = 0ul; iPoint < nPoints; ++iPoint) {
+    for (auto iDim = 0u; iDim < nDim; ++iDim) {
+      parent.coords[iPoint * nDim + iDim] = coordRaw[iPoint * coordInfo->nComponents + iDim];
+    }
+  }
+
+  parent.velocity.resize(static_cast<size_t>(nPoints) * nDim);
+  if (velocityInfo) {
+    const auto velocityRaw = ReadVTUFloatArray(fileData, appendedDataStart, *velocityInfo, headerBytes, nPoints, filename);
+    for (auto iPoint = 0ul; iPoint < nPoints; ++iPoint) {
+      for (auto iDim = 0u; iDim < nDim; ++iDim) {
+        parent.velocity[iPoint * nDim + iDim] = velocityRaw[iPoint * velocityInfo->nComponents + iDim];
+      }
+    }
+  } else {
+    const auto momentumRaw = ReadVTUFloatArray(fileData, appendedDataStart, *momentumInfo, headerBytes, nPoints, filename);
+    for (auto iPoint = 0ul; iPoint < nPoints; ++iPoint) {
+      const auto density = parent.density[iPoint];
+      if (density <= 0.0) {
+        throw runtime_error("Parent VTU Density must be positive when deriving Velocity from Momentum in " + filename + ".");
+      }
+      for (auto iDim = 0u; iDim < nDim; ++iDim) {
+        parent.velocity[iPoint * nDim + iDim] = momentumRaw[iPoint * momentumInfo->nComponents + iDim] / density;
+      }
+    }
+  }
+
+  parent.pressure.resize(nPoints);
+  if (pressureInfo) {
+    parent.pressure = ReadVTUFloatArray(fileData, appendedDataStart, *pressureInfo, headerBytes, nPoints, filename);
+    parent.pressureReadFromFile = true;
+  } else {
+    for (auto iPoint = 0ul; iPoint < nPoints; ++iPoint) {
+      parent.pressure[iPoint] = parent.density[iPoint] * gasConstant * parent.temperature[iPoint];
+    }
+  }
+
+  return parent;
+}
+
+} // namespace
 
 CSolver::CSolver(LINEAR_SOLVER_MODE linear_solver_mode) : System(linear_solver_mode) {
   SU2_ZONE_SCOPED
@@ -4064,6 +4390,298 @@ void CSolver::LoadInletProfile(CGeometry **geometry,
     }
   }
 
+}
+
+void CSolver::LoadFarfieldProfile(CGeometry **geometry,
+                                  CSolver ***solver,
+                                  CConfig *config,
+                                  int val_iter,
+                                  unsigned short val_kind_solver,
+                                  unsigned short val_kind_marker) const {
+  SU2_ZONE_SCOPED
+
+  const auto KIND_SOLVER = val_kind_solver;
+  const auto KIND_MARKER = val_kind_marker;
+
+  if (KIND_MARKER != FAR_FIELD) {
+    SU2_MPI::Error("Unsupported marker type for farfield profiles.", CURRENT_FUNCTION);
+  }
+
+  const auto profile_filename = config->GetFarfield_FileName();
+  const auto nCol_FarfieldFile = nDim + 3;
+
+  vector<string> columnNames;
+  vector<string> columnValues;
+
+  for (unsigned short iMarker = 0; iMarker < config->GetnMarker_All(); iMarker++) {
+    if (config->GetMarker_All_KindBC(iMarker) != KIND_MARKER) continue;
+
+    std::stringstream columnName, columnValue;
+    columnValue << setprecision(15);
+    columnValue << std::scientific;
+
+    columnName << left << setw(24) << "# COORD-X" << left << setw(24) << "COORD-Y";
+    if (nDim == 3) columnName << left << setw(24) << "COORD-Z";
+    columnName << left << setw(24) << "DENSITY";
+    columnName << left << setw(24) << "VELOCITY-X" << left << setw(24) << "VELOCITY-Y";
+    if (nDim == 3) columnName << left << setw(24) << "VELOCITY-Z";
+    columnName << left << setw(24) << "TEMPERATURE" << left << setw(24) << "PRESSURE";
+
+    columnValue << config->GetDensity_FreeStream() << "\t";
+    const auto* velocity = config->GetVelocity_FreeStream();
+    for (unsigned short iDim = 0; iDim < nDim; iDim++) {
+      columnValue << velocity[iDim] << "\t";
+    }
+    columnValue << config->GetTemperature_FreeStream() << "\t" << config->GetPressure_FreeStream();
+
+    columnNames.push_back(columnName.str());
+    columnValues.push_back(columnValue.str());
+  }
+
+  const unsigned short has_names = !columnNames.empty();
+  unsigned short any_has_names;
+  SU2_MPI::Allreduce(&has_names, &any_has_names, 1, MPI_UNSIGNED_SHORT, MPI_MAX, SU2_MPI::GetComm());
+  if (!any_has_names) return;
+
+  CMarkerProfileReaderFVM profileReader(geometry[MESH_0], config, profile_filename, KIND_MARKER,
+                                        nCol_FarfieldFile, columnNames, columnValues);
+
+  unsigned short local_failure = 0;
+  const su2double tolerance = config->GetFarfield_Profile_Matching_Tolerance();
+
+  for (auto iMarker = 0ul; iMarker < config->GetnMarker_All(); iMarker++) {
+    if (config->GetMarker_All_KindBC(iMarker) != KIND_MARKER) continue;
+
+    const auto Marker_Tag = config->GetMarker_All_TagBound(iMarker);
+
+    for (auto jMarker = 0ul; jMarker < profileReader.GetNumberOfProfiles(); jMarker++) {
+      if (profileReader.GetTagForProfile(jMarker) != Marker_Tag) continue;
+
+      const vector<passivedouble>& farfield_data = profileReader.GetDataForProfile(jMarker);
+      const auto nColumns = profileReader.GetNumberOfColumnsInProfile(jMarker);
+      const auto nRows = profileReader.GetNumberOfRowsInProfile(jMarker);
+      vector<su2double> farfield_values(nColumns);
+
+      for (auto iVertex = 0ul; iVertex < geometry[MESH_0]->nVertex[iMarker]; iVertex++) {
+        const auto iPoint = geometry[MESH_0]->vertex[iMarker][iVertex]->GetNode();
+        const auto Coord = geometry[MESH_0]->nodes->GetCoord(iPoint);
+
+        su2double min_dist = 1e16;
+
+        for (auto iRow = 0ul; iRow < nRows; iRow++) {
+          const auto index = iRow * nColumns;
+          const auto dist = GeometryToolbox::Distance(nDim, Coord, &farfield_data[index]);
+          if (dist < min_dist) {
+            min_dist = dist;
+            for (auto iVar = 0ul; iVar < nColumns; iVar++) {
+              farfield_values[iVar] = farfield_data[index + iVar];
+            }
+          }
+        }
+
+        if (min_dist < tolerance) {
+          solver[MESH_0][KIND_SOLVER]->SetFarfieldAtVertex(farfield_values.data(), iMarker, iVertex, nColumns);
+        } else {
+          unsigned long GlobalIndex = geometry[MESH_0]->nodes->GetGlobalIndex(iPoint);
+          cout << "WARNING: Did not find a match between the points in the farfield profile file\n";
+          cout << "and point " << GlobalIndex;
+          cout << std::scientific;
+          cout << " at location: [" << Coord[0] << ", " << Coord[1];
+          if (nDim == 3) cout << ", " << Coord[2];
+          cout << "]\n";
+          cout << "Distance to closest point: " << min_dist << "\n";
+          cout << "Current tolerance:         " << tolerance << "\n\n";
+          cout << "You can increase the tolerance for point matching by changing the value\n";
+          cout << "of the option FARFIELD_MATCHING_TOLERANCE in your *.cfg file." << endl;
+          local_failure++;
+          break;
+        }
+      }
+    }
+
+    if (local_failure > 0) break;
+  }
+
+  unsigned short global_failure;
+  SU2_MPI::Allreduce(&local_failure, &global_failure, 1, MPI_UNSIGNED_SHORT, MPI_SUM, SU2_MPI::GetComm());
+
+  if (global_failure > 0) {
+    SU2_MPI::Error("Prescribed farfield data does not match markers within tolerance.", CURRENT_FUNCTION);
+  }
+
+  for (auto iMesh = 1u; iMesh <= config->GetnMGLevels(); iMesh++) {
+    for (auto iMarker = 0u; iMarker < config->GetnMarker_All(); iMarker++) {
+      if (config->GetMarker_All_KindBC(iMarker) != KIND_MARKER) continue;
+
+      const auto Marker_Tag = config->GetMarker_All_TagBound(iMarker);
+      unsigned short nColumns = 0;
+      for (auto jMarker = 0ul; jMarker < profileReader.GetNumberOfProfiles(); jMarker++) {
+        if (profileReader.GetTagForProfile(jMarker) == Marker_Tag) {
+          nColumns = profileReader.GetNumberOfColumnsInProfile(jMarker);
+          break;
+        }
+      }
+
+      vector<su2double> farfield_values(nColumns);
+      vector<su2double> farfield_fine(nColumns);
+
+      for (auto iVertex = 0ul; iVertex < geometry[iMesh]->nVertex[iMarker]; iVertex++) {
+        const auto iPoint = geometry[iMesh]->vertex[iMarker][iVertex]->GetNode();
+        const auto Normal = geometry[iMesh]->vertex[iMarker][iVertex]->GetNormal();
+        const su2double Area_Parent = GeometryToolbox::Norm(nDim, Normal);
+
+        for (auto& v : farfield_values) v = 0.0;
+
+        for (auto iChildren = 0u; iChildren < geometry[iMesh]->nodes->GetnChildren_CV(iPoint); iChildren++) {
+          const auto Area_Children =
+              solver[iMesh-1][KIND_SOLVER]->GetFarfieldAtVertex(iMarker, iVertex, geometry[iMesh-1],
+                                                                farfield_fine.data(), nColumns);
+          for (auto iVar = 0u; iVar < nColumns; iVar++) {
+            farfield_values[iVar] += farfield_fine[iVar] * Area_Children / Area_Parent;
+          }
+        }
+
+        solver[iMesh][KIND_SOLVER]->SetFarfieldAtVertex(farfield_values.data(), iMarker, iVertex, nColumns);
+      }
+    }
+  }
+}
+
+void CSolver::LoadFarfieldProfileFromParentVTU(CGeometry **geometry,
+                                               CSolver ***solver,
+                                               CConfig *config,
+                                               int val_iter,
+                                               unsigned short val_kind_solver,
+                                               unsigned short val_kind_marker) const {
+  SU2_ZONE_SCOPED
+
+  const auto KIND_SOLVER = val_kind_solver;
+  const auto KIND_MARKER = val_kind_marker;
+
+  if (KIND_MARKER != FAR_FIELD) {
+    SU2_MPI::Error("Unsupported marker type for parent VTU farfield profiles.", CURRENT_FUNCTION);
+  }
+
+  const auto parent_filename = config->GetParent_Flow_FileName();
+  ParentVTUPointData parent;
+
+  try {
+    parent = ReadParentVTUPointData(parent_filename, nDim, config->GetGas_Constant());
+  } catch (const exception& error) {
+    SU2_MPI::Error(error.what(), CURRENT_FUNCTION);
+  }
+
+  if (parent.nPoints == 0) {
+    SU2_MPI::Error("Parent VTU file contains no points for farfield profile interpolation.", CURRENT_FUNCTION);
+  }
+
+  const unsigned short nColumns = static_cast<unsigned short>(2 * nDim + 3);
+  const auto density_position = nDim;
+  const auto velocity_position = nDim + 1;
+  const auto temperature_position = 2 * nDim + 1;
+  const auto pressure_position = 2 * nDim + 2;
+
+  vector<unsigned long> parentPointIDs(parent.nPoints);
+  iota(parentPointIDs.begin(), parentPointIDs.end(), 0ul);
+
+  CADTPointsOnlyClass parentADT(nDim, parent.nPoints, parent.coords.data(), parentPointIDs.data(), false);
+  vector<unsigned long>().swap(parentPointIDs);
+
+  su2double local_min_dist = 1e16;
+  su2double local_max_dist = 0.0;
+  su2double local_sum_dist = 0.0;
+  unsigned long local_count = 0;
+
+  vector<su2double> farfield_values(nColumns, 0.0);
+
+  for (auto iMarker = 0ul; iMarker < config->GetnMarker_All(); iMarker++) {
+    if (config->GetMarker_All_KindBC(iMarker) != KIND_MARKER) continue;
+
+    for (auto iVertex = 0ul; iVertex < geometry[MESH_0]->nVertex[iMarker]; iVertex++) {
+      const auto iPoint = geometry[MESH_0]->vertex[iMarker][iVertex]->GetNode();
+      const auto Coord = geometry[MESH_0]->nodes->GetCoord(iPoint);
+
+      su2double min_dist = 1e16;
+      unsigned long parentPoint = 0;
+      int parentRank = 0;
+      parentADT.DetermineNearestNode(Coord, min_dist, parentPoint, parentRank);
+
+      for (auto iDim = 0u; iDim < nDim; iDim++) {
+        farfield_values[iDim] = Coord[iDim];
+        farfield_values[velocity_position + iDim] = parent.velocity[parentPoint * nDim + iDim];
+      }
+      farfield_values[density_position] = parent.density[parentPoint];
+      farfield_values[temperature_position] = parent.temperature[parentPoint];
+      farfield_values[pressure_position] = parent.pressure[parentPoint];
+
+      solver[MESH_0][KIND_SOLVER]->SetFarfieldAtVertex(farfield_values.data(), iMarker, iVertex, nColumns);
+
+      local_min_dist = min(local_min_dist, min_dist);
+      local_max_dist = max(local_max_dist, min_dist);
+      local_sum_dist += min_dist;
+      local_count++;
+    }
+  }
+
+  su2double global_min_dist = 0.0;
+  su2double global_max_dist = 0.0;
+  su2double global_sum_dist = 0.0;
+  unsigned long global_count = 0;
+
+  if (local_count == 0) local_min_dist = 1e16;
+
+  SU2_MPI::Allreduce(&local_min_dist, &global_min_dist, 1, MPI_DOUBLE, MPI_MIN, SU2_MPI::GetComm());
+  SU2_MPI::Allreduce(&local_max_dist, &global_max_dist, 1, MPI_DOUBLE, MPI_MAX, SU2_MPI::GetComm());
+  SU2_MPI::Allreduce(&local_sum_dist, &global_sum_dist, 1, MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
+  SU2_MPI::Allreduce(&local_count, &global_count, 1, MPI_UNSIGNED_LONG, MPI_SUM, SU2_MPI::GetComm());
+
+  if (rank == MASTER_NODE) {
+    cout << "Parent VTU farfield transfer: " << parent.nPoints << " parent points";
+    if (!parent.pressureReadFromFile) cout << " (pressure reconstructed from density, gas constant, and temperature)";
+    cout << "." << endl;
+
+    if (global_count > 0) {
+      cout << scientific << setprecision(8);
+      cout << "Parent VTU nearest-source distance statistics: min=" << global_min_dist
+           << ", avg=" << global_sum_dist/static_cast<su2double>(global_count)
+           << ", max=" << global_max_dist << "." << endl;
+
+      const su2double tolerance = config->GetFarfield_Profile_Matching_Tolerance();
+      if (global_max_dist > tolerance) {
+        cout << "WARNING: Parent VTU nearest-source max distance is larger than FARFIELD_MATCHING_TOLERANCE="
+             << tolerance << ". This is not treated as a hard error because parent VTU transfer interpolates "
+             << "from a volume solution rather than matching exact boundary coordinates." << endl;
+      }
+    }
+  }
+
+  for (auto iMesh = 1u; iMesh <= config->GetnMGLevels(); iMesh++) {
+    for (auto iMarker = 0u; iMarker < config->GetnMarker_All(); iMarker++) {
+      if (config->GetMarker_All_KindBC(iMarker) != KIND_MARKER) continue;
+
+      vector<su2double> farfield_coarse(nColumns);
+      vector<su2double> farfield_fine(nColumns);
+
+      for (auto iVertex = 0ul; iVertex < geometry[iMesh]->nVertex[iMarker]; iVertex++) {
+        const auto iPoint = geometry[iMesh]->vertex[iMarker][iVertex]->GetNode();
+        const auto Normal = geometry[iMesh]->vertex[iMarker][iVertex]->GetNormal();
+        const su2double Area_Parent = GeometryToolbox::Norm(nDim, Normal);
+
+        for (auto& value : farfield_coarse) value = 0.0;
+
+        for (auto iChildren = 0u; iChildren < geometry[iMesh]->nodes->GetnChildren_CV(iPoint); iChildren++) {
+          const auto Area_Children =
+              solver[iMesh-1][KIND_SOLVER]->GetFarfieldAtVertex(iMarker, iVertex, geometry[iMesh-1],
+                                                                farfield_fine.data(), nColumns);
+          for (auto iVar = 0u; iVar < nColumns; iVar++) {
+            farfield_coarse[iVar] += farfield_fine[iVar] * Area_Children / Area_Parent;
+          }
+        }
+
+        solver[iMesh][KIND_SOLVER]->SetFarfieldAtVertex(farfield_coarse.data(), iMarker, iVertex, nColumns);
+      }
+    }
+  }
 }
 
 

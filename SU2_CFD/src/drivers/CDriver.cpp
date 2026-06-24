@@ -1094,6 +1094,33 @@ void CDriver::PreprocessInlet(CSolver ***solver, CGeometry **geometry, CConfig *
 
   }
 
+  if (config->GetFarfield_Profile_From_File()) {
+
+    if (rank == MASTER_NODE) {
+      if (config->GetFarfield_Profile_From_Parent_File())
+        cout << "\nReading farfield profile from parent flow file: " << config->GetParent_Flow_FileName() << endl;
+      else
+        cout << "\nReading farfield profile from file: " << config->GetFarfield_FileName() << endl;
+    }
+
+    const bool supported_farfield_profile =
+        config->GetFluidProblem() &&
+        (config->GetKind_Regime() == ENUM_REGIME::COMPRESSIBLE) &&
+        !config->GetNEMOProblem() &&
+        !config->GetFEMSolver();
+
+    if (supported_farfield_profile && solver[MESH_0][FLOW_SOL]) {
+      if (config->GetFarfield_Profile_From_Parent_File())
+        solver[MESH_0][FLOW_SOL]->LoadFarfieldProfileFromParentVTU(geometry, solver, config, val_iter, FLOW_SOL, FAR_FIELD);
+      else
+        solver[MESH_0][FLOW_SOL]->LoadFarfieldProfile(geometry, solver, config, val_iter, FLOW_SOL, FAR_FIELD);
+    } else {
+      SU2_MPI::Error("Farfield profile specification via file (C++) has not been \n"
+                     "implemented yet for this solver.\n"
+                     "Please set SPECIFIED_FARFIELD_PROFILE= NO and try again.", CURRENT_FUNCTION);
+    }
+  }
+
 }
 
 void CDriver::RestartSolver(CSolver ***solver, CGeometry **geometry,

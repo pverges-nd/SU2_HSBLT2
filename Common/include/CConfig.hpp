@@ -228,10 +228,15 @@ private:
   nMarker_CfgFile;                /*!< \brief Total number of markers using the config file (note that in
                                         parallel computations this number can be different from nMarker_All). */
 
-  bool Inlet_From_File;         /*!< \brief True if the inlet profile is to be loaded from a file. */
-  string Inlet_Filename;        /*!< \brief Filename specifying an inlet profile. */
-  su2double Inlet_Matching_Tol; /*!< \brief Tolerance used when matching a point to a point from the inlet file. */
-  string ActDisk_FileName;      /*!< \brief Filename specifying an actuator disk. */
+  bool Inlet_From_File;            /*!< \brief True if the inlet profile is to be loaded from a file. */
+  string Inlet_Filename;           /*!< \brief Filename specifying an inlet profile. */
+  su2double Inlet_Matching_Tol;    /*!< \brief Tolerance used when matching a point to a point from the inlet file. */
+  bool Farfield_From_File;         /*!< \brief True if the farfield profile is to be loaded from a file. */
+  string Farfield_Filename;        /*!< \brief Filename specifying a farfield profile. */
+  bool Farfield_From_Parent_File;  /*!< \brief True if the farfield profile is to be loaded from a parent solution file. */
+  string Parent_Flow_Filename;     /*!< \brief Filename specifying a parent flow solution for farfield profiles. */
+  su2double Farfield_Matching_Tol; /*!< \brief Tolerance used when matching a point to a point from the farfield file. */
+  string ActDisk_FileName;         /*!< \brief Filename specifying an actuator disk. */
 
   string *Marker_Euler,           /*!< \brief Euler wall markers. */
   *Marker_FarField,               /*!< \brief Far field markers. */
@@ -5165,6 +5170,18 @@ public:
   bool GetInlet_Profile_From_File(void) const { return Inlet_From_File; }
 
   /*!
+   * \brief Check if the farfield profile(s) are specified in an input file
+   * \return True if an input file is to be used for the farfield profile(s)
+   */
+  bool GetFarfield_Profile_From_File(void) const { return Farfield_From_File || Farfield_From_Parent_File; }
+
+  /*!
+   * \brief Check if the farfield profile(s) are specified from a parent VTU solution file.
+   * \return True if a parent flow file is to be used for the farfield profile(s).
+   */
+  bool GetFarfield_Profile_From_Parent_File(void) const { return Farfield_From_Parent_File; }
+
+  /*!
    * \brief Get name of the input file for the specified actuator disk.
    * \return Name of the input file for the specified actuator disk.
    */
@@ -5175,6 +5192,12 @@ public:
    * \return Tolerance used for matching a point to a specified inlet
    */
   su2double GetInlet_Profile_Matching_Tolerance(void) const { return Inlet_Matching_Tol; }
+
+  /*!
+   * \brief Get the tolerance used for matching two points on a specified farfield boundary
+   * \return Tolerance used for matching a point to a specified farfield boundary
+   */
+  su2double GetFarfield_Profile_Matching_Tolerance(void) const { return Farfield_Matching_Tol; }
 
   /*!
    * \brief Get the type of incompressible inlet from the list.
@@ -5859,6 +5882,51 @@ public:
 
 
     return inletProfileFilename;
+  }
+
+  /*!
+   * \brief Get name of the input file for the specified farfield profile.
+   * \return Name of the input file for the specified farfield profile.
+   */
+  string GetFarfield_FileName(void) const {
+
+    string farfieldProfileFilename = Farfield_Filename;
+
+    PrintingToolbox::TrimExtension(".dat", farfieldProfileFilename);
+    PrintingToolbox::TrimExtension(".csv", farfieldProfileFilename);
+
+    if (GetMultizone_Problem())
+      farfieldProfileFilename = GetMultizone_FileName(farfieldProfileFilename, GetiZone(), "");
+
+    if (GetTime_Domain() && GetRestart()) {
+      farfieldProfileFilename = GetUnsteady_FileName(farfieldProfileFilename, GetRestart_Iter(), "");
+    }
+
+    farfieldProfileFilename += ".dat";
+
+    return farfieldProfileFilename;
+  }
+
+  /*!
+   * \brief Get name of the parent flow VTU file for specified farfield profile interpolation.
+   * \return Name of the parent flow VTU file.
+   */
+  string GetParent_Flow_FileName(void) const {
+
+    string parentFlowFilename = Parent_Flow_Filename;
+
+    PrintingToolbox::TrimExtension(".vtu", parentFlowFilename);
+
+    if (GetMultizone_Problem())
+      parentFlowFilename = GetMultizone_FileName(parentFlowFilename, GetiZone(), "");
+
+    if (GetTime_Domain() && GetRestart()) {
+      parentFlowFilename = GetUnsteady_FileName(parentFlowFilename, GetRestart_Iter(), "");
+    }
+
+    parentFlowFilename += ".vtu";
+
+    return parentFlowFilename;
   }
 
 

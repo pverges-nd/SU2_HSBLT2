@@ -127,6 +127,14 @@ void CFVMFlowSolverBase<V, R>::Allocate(const CConfig& config) {
 
   AllocVectorOfMatrices(nVertex, nDim, Inlet_FlowDir);
 
+  /*--- Store the value of the prescribed farfield primitive profile at the BC ---*/
+
+  AllocVectorOfVectors(nVertex, Farfield_Density);
+  AllocVectorOfVectors(nVertex, Farfield_Temperature);
+  AllocVectorOfVectors(nVertex, Farfield_Pressure);
+  AllocVectorOfVectors(nVertex, Farfield_PressureSpecified, static_cast<unsigned short>(0));
+  AllocVectorOfMatrices(nVertex, nDim, Farfield_Velocity);
+
   /*--- Force definition and coefficient arrays for all of the markers ---*/
 
   AllocVectorOfVectors(nVertex, CPressure);
@@ -782,6 +790,52 @@ su2double CFVMFlowSolverBase<V, R>::GetInletAtVertex(unsigned short iMarker, uns
   }
 
   /*--- Compute boundary face area for this vertex. ---*/
+
+  su2double Normal[MAXNDIM] = {0.0};
+  geometry->vertex[iMarker][iVertex]->GetNormal(Normal);
+  return GeometryToolbox::Norm(nDim, Normal);
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::SetFarfieldAtVertex(const su2double* val_farfield, unsigned short iMarker,
+                                                   unsigned long iVertex, unsigned short nColumns) {
+  SU2_ZONE_SCOPED
+
+  const auto density_position = nDim;
+  const auto velocity_position = nDim + 1;
+  const auto temperature_position = 2 * nDim + 1;
+  const auto pressure_position = 2 * nDim + 2;
+
+  Farfield_Density[iMarker][iVertex] = val_farfield[density_position];
+  Farfield_Temperature[iMarker][iVertex] = val_farfield[temperature_position];
+  Farfield_PressureSpecified[iMarker][iVertex] = nColumns > pressure_position;
+  if (Farfield_PressureSpecified[iMarker][iVertex]) {
+    Farfield_Pressure[iMarker][iVertex] = val_farfield[pressure_position];
+  }
+  for (unsigned short iDim = 0; iDim < nDim; iDim++) {
+    Farfield_Velocity[iMarker][iVertex][iDim] = val_farfield[velocity_position + iDim];
+  }
+}
+
+template <class V, ENUM_REGIME R>
+su2double CFVMFlowSolverBase<V, R>::GetFarfieldAtVertex(unsigned short iMarker, unsigned long iVertex,
+                                                        const CGeometry* geometry, su2double* val_farfield,
+                                                        unsigned short nColumns) const {
+  SU2_ZONE_SCOPED
+
+  const auto density_position = nDim;
+  const auto velocity_position = nDim + 1;
+  const auto temperature_position = 2 * nDim + 1;
+  const auto pressure_position = 2 * nDim + 2;
+
+  val_farfield[density_position] = Farfield_Density[iMarker][iVertex];
+  val_farfield[temperature_position] = Farfield_Temperature[iMarker][iVertex];
+  if (nColumns > pressure_position) {
+    val_farfield[pressure_position] = Farfield_Pressure[iMarker][iVertex];
+  }
+  for (unsigned short iDim = 0; iDim < nDim; iDim++) {
+    val_farfield[velocity_position + iDim] = Farfield_Velocity[iMarker][iVertex][iDim];
+  }
 
   su2double Normal[MAXNDIM] = {0.0};
   geometry->vertex[iMarker][iVertex]->GetNormal(Normal);
